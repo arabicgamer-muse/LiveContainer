@@ -1,0 +1,211 @@
+name: Build LC+SS with GordonFreem3n modified SideStore
+
+# Builds LiveContainer+SideStore where the embedded SideStore is
+# GordonFreem3n's modified SideStore (sidestore-login-fix):
+#   SideStore/SideStore @ a6cb0e7 (2026-12-26)
+#   + SideSign PR #14 (olivame, Xcode identity headers, -20970)
+#   + identity-retry patch (-29004, up to 6 attempts)
+# Same recipe as GordonFreem3n/sidestore-login-fix compilar.yml, built
+# from source in this workflow (default), or optionally downloaded from
+# that repo's releases (shortcut, third-party prebuilt).
+#
+# Upstream LC does not build SideStore: .github/build_github.sh wgets a
+# prebuilt SideStore.ipa from LiveContainer/SideStore nightly. This
+# workflow patches that line in-runner to cp our modified SideStore.ipa.
+#
+# Artifacts (unsigned/ad-hoc like upstream; sign before installing):
+#   SideStore-modified.ipa         standalone modified SideStore
+#   LiveContainer+SideStore.ipa    LC nightly-style, modified SS embedded
+# Artifact names mirror LC nightly release assets
+# (LiveContainer+SideStore.ipa / LiveContainer.ipa).
+
+on:
+  workflow_dispatch:
+    inputs:
+      sidestore_source:
+        description: "source = build GordonFreem3n recipe from source (recommended); release = download his prebuilt release IPA"
+        required: false
+        type: choice
+        options: [source, release]
+        default: source
+      sidestore_ref:
+        description: "SideStore/SideStore ref (GordonFreem3n compilar.yml pin)"
+        required: false
+        default: "a6cb0e7b5cbe8ab5feef2a357dc9a6bdd6ad5aa0"
+      sidesign_commit:
+        description: "SideSign PR #14 head commit (GordonFreem3n pin)"
+        required: false
+        default: "8f2154754f7b8f3d86ece34a1afb14be4ca63c62"
+      release_tag:
+        description: "GordonFreem3n release tag (only for sidestore_source=release)"
+        required: false
+        default: "v1.1-fix"
+
+jobs:
+  build:
+    name: Build LC+SS (modified SideStore)
+    runs-on: xcode-27
+    env:
+      scheme: LiveContainer
+      archive_path: archive
+    steps:
+      - uses: maxim-lobanov/setup-xcode@v1
+        with:
+          xcode-version: '27.2'
+
+      - name: Checkout LiveContainer (this fork)
+        uses: actions/checkout@v6
+        with:
+          submodules: recursive
+
+      # ---- Modified SideStore: build from source (default) ----
+      - name: Checkout SideStore/SideStore (GordonFreem3n base)
+        if: inputs.sidestore_source == 'source'
+        uses: actions/checkout@v6
+        with:
+          repository: SideStore/SideStore
+          ref: ${{ inputs.sidestore_ref }}
+          path: sidestore-src
+          submodules: recursive
+
+      - name: Apply SideSign PR #14 (Xcode identity headers, -20970)
+        if: inputs.sidestore_source == 'source'
+        working-directory: sidestore-src/Dependencies/SideSign
+        run: |
+          set -euo pipefail
+          git fetch origin pull/14/head
+          git checkout ${{ inputs.sidesign_commit }}
+          echo "SideSign at: $(git rev-parse HEAD)"
+          # Fail loudly if PR #14 fix is not in the tree we compile.
+          grep -R 'clientAppName' Sources/Constants.swift \
+            || { echo "::error::PR #14 clientAppName missing in SideSign"; exit 1; }
+          grep -R 'com.apple.dt.Xcode' Sources/Constants.swift \
+            || { echo "::error::PR #14 Xcode bundle id missing in SideSign"; exit 1; }
+          grep -R '"capp"' Sources/DeveloperPortal/Authentication.swift \
+            || { echo "::error::PR #14 capp field missing in Authentication.swift"; exit 1; }
+
+      - name: Apply identity-retry patch (-29004, GordonFreem3n compilar.yml)
+        if: inputs.sidestore_source == 'source'
+        working-directory: sidestore-src
+        shell: bash
+        run: |
+          set -euo pipefail
+          cat > /tmp/arreglo.py <<'FIN'
+          def cambiar(ruta, viejo, nuevo):
+              texto = open(ruta).read()
+              assert texto.count(viejo) == 1, f"No encontre el lugar a cambiar en {ruta}: {viejo!r}"
+              open(ruta, "w").write(texto.replace(viejo, nuevo))
+
+          # -29004: si Apple rechaza la identidad, crear otra (idea de Project516/SideStore#1)
+          cambiar("SideStore/Core/Anisette/AnisetteConfigManager.swift",
+                  "    private nonisolated var configFileURL: URL {\n",
+                  "    public nonisolated func resetIdentity() {\n"
+                  "        anisetteAdiBlob = nil\n"
+                  "        anisetteIdentifier = nil\n"
+                  "        SideSign.AnisetteDataManager.shared.clearCache()\n"
+                  "    }\n\n"
+                  "    private nonisolated var configFileURL: URL {\n")
+          op = "SideStore/Core/Operations/StandaloneOperations/SignInOperation.swift"
+          cambiar(op, "try await self.signIn(appleID: appleID, password: password)\n",
+                      "try await self.signInWithRetry(appleID: appleID, password: password)\n")
+          cambiar(op, "    private func signIn(appleID: String, password: String) async throws -> (ALTAccount, ALTAppleAPISession) {\n",
+          """    private func signInWithRetry(appleID: String, password: String) async throws -> (ALTAccount, ALTAppleAPISession) {
+                  for attempt in 1..<6 {
+                      do {
+                          return try await self.signIn(appleID: appleID, password: password)
+                      } catch ALTServerError.underlyingError(code: -29004, message: _) {
+                          if self.isCancelled { throw OperationError.cancelled }
+                          self.debugLog("[SignInOperation] identidad rechazada \\(attempt), probando otra")
+                          AnisetteConfigManager.shared.resetIdentity()
+                          try await Task.sleep(nanoseconds: 5_000_000_000)
+                      }
+                  }
+                  return try await self.signIn(appleID: appleID, password: password)
+              }
+
+              private func signIn(appleID: String, password: String) async throws -> (ALTAccount, ALTAppleAPISession) {
+          """)
+          FIN
+          python3 /tmp/arreglo.py
+          grep -R 'signInWithRetry' SideStore/Core/Operations/StandaloneOperations/SignInOperation.swift \
+            || { echo "::error::retry patch not present"; exit 1; }
+          grep -R 'resetIdentity' SideStore/Core/Anisette/AnisetteConfigManager.swift \
+            || { echo "::error::resetIdentity patch not present"; exit 1; }
+          git diff --stat
+
+      - name: Build modified SideStore.ipa (GordonFreem3n recipe)
+        if: inputs.sidestore_source == 'source'
+        working-directory: sidestore-src
+        run: |
+          set -euo pipefail
+          brew install ldid xcbeautify
+          python3 scripts/ci/workflow.py build
+          test -f SideStore.ipa
+          ls -lh SideStore.ipa
+          cp SideStore.ipa "$GITHUB_WORKSPACE/SideStore-modified.ipa"
+
+      - name: Upload build logs on failure
+        if: failure() && inputs.sidestore_source == 'source'
+        uses: actions/upload-artifact@v7
+        with:
+          name: sidestore-build-logs
+          path: sidestore-src/build/logs
+          if-no-files-found: ignore
+
+      # ---- Modified SideStore: release download (shortcut) ----
+      - name: Download GordonFreem3n release SideStore.ipa
+        if: inputs.sidestore_source == 'release'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          echo "::warning::Using third-party prebuilt IPA from GordonFreem3n/sidestore-login-fix ${{ inputs.release_tag }}. Source build is the trusted route."
+          gh release download "${{ inputs.release_tag }}" \
+            --repo GordonFreem3n/sidestore-login-fix \
+            --pattern 'SideStore.ipa' --output SideStore-modified.ipa
+          test -f SideStore-modified.ipa
+          ls -lh SideStore-modified.ipa
+          # Sanity: must be a zip containing Payload/SideStore.app
+          unzip -l SideStore-modified.ipa | grep -q 'Payload/SideStore.app/' \
+            || { echo "::error::Release IPA does not contain Payload/SideStore.app"; exit 1; }
+
+      - name: Upload modified SideStore.ipa
+        uses: actions/upload-artifact@v7
+        with:
+          name: SideStore-modified.ipa
+          path: SideStore-modified.ipa
+
+      # ---- LiveContainer archive + packaging ----
+      - name: Archive LiveContainer
+        run: |
+          brew list ldid >/dev/null 2>&1 || brew install ldid
+          xcodebuild archive -archivePath "$archive_path" -scheme "$scheme" \
+            -project LiveContainer.xcodeproj -sdk iphoneos -arch arm64 \
+            -configuration Release | xcpretty && exit ${PIPESTATUS[0]}
+
+      - name: Point build_github.sh at modified SideStore.ipa
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import pathlib, sys
+          p = pathlib.Path(".github/build_github.sh")
+          s = p.read_text()
+          old = "wget https://github.com/LiveContainer/SideStore/releases/download/nightly/SideStore.ipa"
+          if old not in s:
+              sys.exit("::error::wget line not found in build_github.sh; upstream script changed, patch manually")
+          s = s.replace(old, 'cp "$SIDESTORE_IPA" SideStore.ipa')
+          p.write_text(s)
+          print("build_github.sh patched to use modified SideStore.ipa")
+          PY
+          grep -n "SIDESTORE_IPA" .github/build_github.sh
+
+      - name: Create LiveContainer+SideStore.ipa
+        env:
+          SIDESTORE_IPA: ${{ github.workspace }}/SideStore-modified.ipa
+        run: sh .github/build_github.sh
+
+      - name: Upload LiveContainer+SideStore.ipa
+        uses: actions/upload-artifact@v7
+        with:
+          name: LiveContainer+SideStore.ipa
+          path: LiveContainer+SideStore.ipa

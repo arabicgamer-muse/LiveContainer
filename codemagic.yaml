@@ -1,0 +1,196 @@
+# Codemagic build: LiveContainer+SideStore with GordonFreem3n modified SideStore
+#
+# Codemagic equivalent of .github/workflows/build-lcss-fixed.yml in the
+# arabicgamer-muse/LiveContainer fork (source mode only; no third-party
+# prebuilt IPA). Builds, from source:
+#   SideStore/SideStore @ a6cb0e7 (2026-12-26)
+#   + SideSign PR #14 (olivame, Xcode identity headers, fixes -20970)
+#   + identity-retry patch (-29004, up to 6 attempts, GordonFreem3n recipe)
+# then archives LiveContainer and packages LiveContainer+SideStore.ipa
+# with that modified SideStore embedded (patching .github/build_github.sh
+# so it copies our SideStore.ipa instead of wget-ing the nightly one).
+#
+# Artifacts (unsigned/ad-hoc like upstream; sign before installing):
+#   LiveContainer+SideStore.ipa   LC with modified SideStore embedded
+#   SideStore-modified.ipa        standalone modified SideStore
+#
+# SETUP (one-time, not done by this file):
+#   1. Sign up at codemagic.io with GitHub OAuth (use the
+#      arabicgamer-muse GitHub account that owns the fork).
+#   2. Add application -> GitHub -> arabicgamer-muse/LiveContainer.
+#      Grant Codemagic access to that repo when GitHub asks.
+#   3. Commit this file as codemagic.yaml in the REPO ROOT of the fork
+#      (Codemagic only reads it from root), push to main.
+#   4. In Codemagic, open the app -> Start new build -> workflow
+#      "Build LC+SS (modified SideStore)" -> branch main -> Start.
+#   Free tier: mac_mini_m2 instance, 500 macOS minutes/month for
+#   individuals (per Codemagic pricing checked 2026-12-28); this build
+#   should take well under that. No code-signing setup needed: the
+#   IPAs are unsigned/ad-hoc and get signed later by SideStore itself.
+#
+# Notes / risks:
+#   - xcode: latest (not pinned to 27.2 like GordonFreem3n's GitHub
+#     recipe) because Codemagic's available Xcode versions differ from
+#     GitHub's xcode-27 runner; if the build fails on SDK/API grounds,
+#     check Codemagic's macOS/Xcode version list and pin the closest
+#     available version here (e.g. xcode: 27.2 if offered).
+#   - No triggering section: builds are started manually from the
+#     Codemagic UI, so pushes don't burn free minutes.
+
+workflows:
+  build-lcss-fixed:
+    name: Build LC+SS (modified SideStore)
+    instance_type: mac_mini_m2
+    max_build_duration: 120
+    environment:
+      xcode: latest
+      vars:
+        # GordonFreem3n compilar.yml pins
+        SIDESTORE_REF: "a6cb0e7b5cbe8ab5feef2a357dc9a6bdd6ad5aa0"
+        SIDESIGN_COMMIT: "8f2154754f7b8f3d86ece34a1afb14be4ca63c62"
+        # LiveContainer packaging (build_github.sh reads these)
+        scheme: "LiveContainer"
+        archive_path: "archive"
+    scripts:
+      - name: Environment check + LiveContainer submodules
+        script: |
+          #!/bin/bash
+          set -euo pipefail
+          xcodebuild -version
+          sw_vers
+          git submodule update --init --recursive
+          git submodule status
+
+      - name: Checkout SideStore/SideStore (GordonFreem3n base)
+        script: |
+          #!/bin/bash
+          set -euo pipefail
+          git clone https://github.com/SideStore/SideStore.git sidestore-src
+          cd sidestore-src
+          git checkout "$SIDESTORE_REF"
+          git submodule update --init --recursive
+          echo "SideStore at: $(git rev-parse HEAD)"
+
+      - name: Apply SideSign PR #14 (Xcode identity headers, -20970)
+        script: |
+          #!/bin/bash
+          set -euo pipefail
+          cd sidestore-src/Dependencies/SideSign
+          git fetch origin pull/14/head
+          git checkout "$SIDESIGN_COMMIT"
+          echo "SideSign at: $(git rev-parse HEAD)"
+          # Fail loudly if PR #14 fix is not in the tree we compile.
+          grep -R 'clientAppName' Sources/Constants.swift \
+            || { echo "ERROR: PR #14 clientAppName missing in SideSign"; exit 1; }
+          grep -R 'com.apple.dt.Xcode' Sources/Constants.swift \
+            || { echo "ERROR: PR #14 Xcode bundle id missing in SideSign"; exit 1; }
+          grep -R '"capp"' Sources/DeveloperPortal/Authentication.swift \
+            || { echo "ERROR: PR #14 capp field missing in Authentication.swift"; exit 1; }
+
+      - name: Apply identity-retry patch (-29004, GordonFreem3n recipe)
+        script: |
+          #!/bin/bash
+          set -euo pipefail
+          cd sidestore-src
+          cat > /tmp/arreglo.py <<'FIN'
+          def cambiar(ruta, viejo, nuevo):
+              texto = open(ruta).read()
+              assert texto.count(viejo) == 1, f"No encontre el lugar a cambiar en {ruta}: {viejo!r}"
+              open(ruta, "w").write(texto.replace(viejo, nuevo))
+
+          # -29004: si Apple rechaza la identidad, crear otra (idea de Project516/SideStore#1)
+          cambiar("SideStore/Core/Anisette/AnisetteConfigManager.swift",
+                  "    private nonisolated var configFileURL: URL {\n",
+                  "    public nonisolated func resetIdentity() {\n"
+                  "        anisetteAdiBlob = nil\n"
+                  "        anisetteIdentifier = nil\n"
+                  "        SideSign.AnisetteDataManager.shared.clearCache()\n"
+                  "    }\n\n"
+                  "    private nonisolated var configFileURL: URL {\n")
+          op = "SideStore/Core/Operations/StandaloneOperations/SignInOperation.swift"
+          cambiar(op, "try await self.signIn(appleID: appleID, password: password)\n",
+                      "try await self.signInWithRetry(appleID: appleID, password: password)\n")
+          cambiar(op, "    private func signIn(appleID: String, password: String) async throws -> (ALTAccount, ALTAppleAPISession) {\n",
+          """    private func signInWithRetry(appleID: String, password: String) async throws -> (ALTAccount, ALTAppleAPISession) {
+                  for attempt in 1..<6 {
+                      do {
+                          return try await self.signIn(appleID: appleID, password: password)
+                      } catch ALTServerError.underlyingError(code: -29004, message: _) {
+                          if self.isCancelled { throw OperationError.cancelled }
+                          self.debugLog("[SignInOperation] identidad rechazada \\(attempt), probando otra")
+                          AnisetteConfigManager.shared.resetIdentity()
+                          try await Task.sleep(nanoseconds: 5_000_000_000)
+                      }
+                  }
+                  return try await self.signIn(appleID: appleID, password: password)
+              }
+
+              private func signIn(appleID: String, password: String) async throws -> (ALTAccount, ALTAppleAPISession) {
+          """)
+          FIN
+          python3 /tmp/arreglo.py
+          grep -R 'signInWithRetry' SideStore/Core/Operations/StandaloneOperations/SignInOperation.swift \
+            || { echo "ERROR: retry patch not present"; exit 1; }
+          grep -R 'resetIdentity' SideStore/Core/Anisette/AnisetteConfigManager.swift \
+            || { echo "ERROR: resetIdentity patch not present"; exit 1; }
+          git diff --stat
+
+      - name: Build modified SideStore.ipa (GordonFreem3n recipe)
+        script: |
+          #!/bin/bash
+          set -euo pipefail
+          command -v ldid >/dev/null 2>&1 || brew install ldid
+          command -v xcbeautify >/dev/null 2>&1 || brew install xcbeautify
+          cd sidestore-src
+          python3 scripts/ci/workflow.py build
+          test -f SideStore.ipa
+          ls -lh SideStore.ipa
+          cp SideStore.ipa "$CM_BUILD_DIR/SideStore-modified.ipa"
+          # Sanity: must be a zip containing Payload/SideStore.app
+          unzip -l "$CM_BUILD_DIR/SideStore-modified.ipa" | grep -q 'Payload/SideStore.app/' \
+            || { echo "ERROR: SideStore.ipa does not contain Payload/SideStore.app"; exit 1; }
+
+      - name: Archive LiveContainer
+        script: |
+          #!/bin/bash
+          set -euo pipefail
+          command -v ldid >/dev/null 2>&1 || brew install ldid
+          xcodebuild archive -archivePath "$archive_path" -scheme "$scheme" \
+            -project LiveContainer.xcodeproj -sdk iphoneos -arch arm64 \
+            -configuration Release 2>&1 | tee /tmp/xcodebuild-archive.log | xcbeautify
+          test -d "$archive_path.xcarchive/Products/Applications"
+
+      - name: Point build_github.sh at modified SideStore.ipa
+        script: |
+          #!/bin/bash
+          set -euo pipefail
+          python3 - <<'PY'
+          import pathlib, sys
+          p = pathlib.Path(".github/build_github.sh")
+          s = p.read_text()
+          old = "wget https://github.com/LiveContainer/SideStore/releases/download/nightly/SideStore.ipa"
+          if old not in s:
+              sys.exit("ERROR: wget line not found in build_github.sh; upstream script changed, patch manually")
+          s = s.replace(old, 'cp "$SIDESTORE_IPA" SideStore.ipa')
+          p.write_text(s)
+          print("build_github.sh patched to use modified SideStore.ipa")
+          PY
+          grep -n "SIDESTORE_IPA" .github/build_github.sh
+
+      - name: Create LiveContainer+SideStore.ipa
+        script: |
+          #!/bin/bash
+          set -euo pipefail
+          export SIDESTORE_IPA="$CM_BUILD_DIR/SideStore-modified.ipa"
+          test -f "$SIDESTORE_IPA"
+          sh .github/build_github.sh
+          test -f "LiveContainer+SideStore.ipa"
+          ls -lh "LiveContainer+SideStore.ipa" "SideStore-modified.ipa"
+          unzip -l "LiveContainer+SideStore.ipa" | grep -q 'Payload/LiveContainer.app/Frameworks/SideStoreApp.framework/' \
+            || { echo "ERROR: LC+SS IPA missing embedded SideStoreApp.framework"; exit 1; }
+
+    artifacts:
+      - LiveContainer+SideStore.ipa
+      - SideStore-modified.ipa
+      - sidestore-src/build/logs/**
+      - /tmp/xcodebuild-archive.log

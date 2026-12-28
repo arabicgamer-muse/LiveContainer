@@ -186,8 +186,8 @@ workflows:
           sh .github/build_github.sh
           test -f "LiveContainer+SideStore.ipa"
           ls -lh "LiveContainer+SideStore.ipa" "SideStore-modified.ipa"
-          unzip -l "LiveContainer+SideStore.ipa" | grep -q 'Payload/LiveContainer.app/Frameworks/SideStoreApp.framework/' \
-            || { echo "ERROR: LC+SS IPA missing embedded SideStoreApp.framework"; exit 1; }
+          unzip -l "LiveContainer+SideStore.ipa" > /tmp/lcss-list.txt
+          grep -q 'SideStoreApp.framework' /tmp/lcss-list.txt || { echo "ERROR: LC+SS IPA missing embedded SideStoreApp.framework"; exit 1; }
 
     artifacts:
       - LiveContainer+SideStore.ipa

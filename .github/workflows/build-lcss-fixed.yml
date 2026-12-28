@@ -44,7 +44,7 @@ on:
 jobs:
   build:
     name: Build LC+SS (modified SideStore)
-    runs-on: macos-15-intel
+    runs-on: macos-15
     env:
       scheme: LiveContainer
       archive_path: archive
